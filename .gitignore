@@ -1,0 +1,9 @@
+test/web/
+test/yt/
+test/clips/
+test/data/
+test/*.mp4
+test/*.jpg
+node_modules/
+.venv/
+.DS_Store
