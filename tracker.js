@@ -29,7 +29,7 @@ const KINDS = {
   },
 };
 
-export async function createTracker(kind = 'pose', { variant = 'lite' } = {}) {
+export async function createTracker(kind = 'pose', { variant = 'lite', forceCpu = false } = {}) {
   const k = KINDS[kind];
   if (!k) throw new Error('Unbekannter Tracker: ' + kind);
   const fs = await fileset();
@@ -41,6 +41,7 @@ export async function createTracker(kind = 'pose', { variant = 'lite' } = {}) {
     ...k.options,
   });
   try {
+    if (forceCpu) throw new Error('CPU verlangt');
     task = await make('GPU');
   } catch (err) {
     console.warn('GPU nicht verfuegbar, nehme CPU', err);

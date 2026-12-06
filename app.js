@@ -39,6 +39,8 @@ let history = store.get('golf.history', []);   // [{key, n, metrics, notes}]
 const replays = new Map();   // key -> {swing, frames}
 let shownKey = null;
 let lastSwingExport = null;
+let stepFps = 0, stepToken = 0;
+let detectErrors = 0, switchingCpu = false;
 
 const grab = document.createElement('canvas');
 const gctx = grab.getContext('2d');
@@ -151,7 +153,7 @@ function fitCanvas() {
   const w = Math.round(vw * scale), h = Math.round(vh * scale);
   if (overlay.width !== w || overlay.height !== h) {
     overlay.width = w; overlay.height = h;
-    stage.style.aspectRatio = `${vw} / ${vh}`;
+    stage.style.setProperty('--ar', String(vw / vh));
     const g = 288 / Math.min(vw, vh);
     grab.width = Math.round(vw * g); grab.height = Math.round(vh * g);
     detector.setOptions({ aspect: vw / vh });
@@ -196,14 +198,30 @@ function onFrame(now, meta) {
   if (!running) return;
   schedule();
   if (video.readyState < 2 || !fitCanvas() || !tracker) return;
-  const t = frameTime(now, meta);
+  processFrame(frameTime(now, meta));
+}
+
+function processFrame(t) {
   if (t <= lastT) return;
   const dt = t - lastT;
   lastT = t;
   if (dt > 0 && dt < 1000) fpsEma = fpsEma ? fpsEma * 0.9 + (1000 / dt) * 0.1 : 1000 / dt;
 
   let res = null;
-  try { res = tracker.detect(video, t); } catch (err) { console.warn('Erkennung fehlgeschlagen', err); }
+  try { res = tracker.detect(video, t); detectErrors = 0; } catch (err) {
+    console.warn('Erkennung fehlgeschlagen', err);
+    // Manche Geraete starten die GPU-Variante, scheitern aber beim Rechnen: dann auf CPU wechseln.
+    if (++detectErrors === 8 && tracker.delegate === 'GPU' && !switchingCpu) {
+      switchingCpu = true;
+      const old = tracker;
+      tracker = null;
+      createTracker('pose', { variant: opts.model, forceCpu: true }).then((tr) => {
+        old.close(); tracker = tr; switchingCpu = false; detectErrors = 0;
+        $('info').textContent = 'Erkennung läuft auf dem Prozessor (langsamer), weil die Grafikeinheit nicht mitspielt.';
+      }).catch((e) => { console.error(e); switchingCpu = false; tracker = old; });
+      return;
+    }
+  }
   const sample = { t, lm: res ? res.lm : null, wl: res ? res.wl : null };
   let events = [];
   try { events = detector.push(sample) || []; } catch (err) { console.error('Auswertung fehlgeschlagen', err); }
@@ -375,15 +393,17 @@ async function startReplay(key) {
   const nearest = (t) => frames.reduce((best, f, i) => (Math.abs(f.t - t) < Math.abs(frames[best].t - t) ? i : best), 0);
   const iTop = nearest(swing.tTop), iImpact = nearest(swing.tImpact);
   const w = overlay.width, h = overlay.height;
+  let lastBmp = null;     // fehlt zu einem Bild das Foto, bleibt das vorige stehen (kein Flackern)
   for (let loop = 0; loop < 3 && token === replayToken; loop++) {
     const path = [];
     for (let i = 0; i < frames.length && token === replayToken; i++) {
       const f = frames[i];
       let bmp = null;
       if (f.blob) { try { bmp = await createImageBitmap(f.blob); } catch (_) { bmp = null; } }
-      if (token !== replayToken) { if (bmp && bmp.close) bmp.close(); return; }
+      if (token !== replayToken) { if (bmp && bmp.close) bmp.close(); break; }
+      if (bmp) { if (lastBmp && lastBmp.close) lastBmp.close(); lastBmp = bmp; }
       ctx.clearRect(0, 0, w, h);
-      if (bmp) { ctx.drawImage(bmp, 0, 0, w, h); if (bmp.close) bmp.close(); }
+      if (lastBmp) ctx.drawImage(lastBmp, 0, 0, w, h);
       else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h); }
       if (f.lm && f.t >= swing.tStart) { const hp = handsOf(f.lm); if (hp) path.push(hp); }
       drawSkeleton(f.lm, w, h, { trailPts: path, mark: rp.mark });
@@ -394,6 +414,7 @@ async function startReplay(key) {
       await sleep(wait);
     }
   }
+  if (lastBmp && lastBmp.close) lastBmp.close();
   if (token === replayToken) stopReplay();
 }
 
@@ -450,6 +471,15 @@ async function start(kind, url) {
       video.srcObject = stream;
       stage.classList.toggle('mirror', opts.cam === 'user');
     }
+    if (kind === 'file' && stepFps) {
+      // Testmodus: Datei Bild fuer Bild durchgehen (unabhaengig davon, ob der Tab im Vordergrund ist)
+      video.loop = false;
+      await new Promise((res) => { if (video.readyState >= 2) res(); else video.addEventListener('loadeddata', res, { once: true }); });
+      $('start').hidden = true;
+      msg.textContent = '';
+      runStepped(stepFps);
+      return;
+    }
     await video.play();
     $('start').hidden = true;
     msg.textContent = '';
@@ -465,6 +495,17 @@ async function start(kind, url) {
       : name === 'NotFoundError' ? 'Keine Kamera gefunden.'
         : (err && err.message) || 'Start fehlgeschlagen.';
   }
+}
+
+async function runStepped(fps) {
+  const token = ++stepToken;
+  const dur = video.duration;
+  for (let t = 0; t < dur && token === stepToken; t += 1 / fps) {
+    await new Promise((res) => { video.addEventListener('seeked', res, { once: true }); video.currentTime = t; });
+    if (!fitCanvas()) continue;
+    processFrame(t * 1000 + 1);
+  }
+  window.__golfStepDone = true;
 }
 
 let wakeLock = null;
@@ -539,7 +580,9 @@ renderHistory();
 if (history.length) showSwing(history[history.length - 1].key);
 
 // Testhilfe: ?video=pfad/zur/datei.mp4 spielt eine Datei statt der Kamera ab.
-const demo = new URLSearchParams(location.search).get('video');
+const params = new URLSearchParams(location.search);
+const demo = params.get('video');
+stepFps = Number(params.get('step')) || 0;
 if (demo) start('file', demo);
 
 window.__golf = { get detector() { return detector; }, get history() { return history; }, get fps() { return fpsEma; }, get mode() { return mode; }, replays };
